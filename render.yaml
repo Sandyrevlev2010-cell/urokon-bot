@@ -1,24 +1,23 @@
 services:
-  - type: worker
+  - type: web
     name: urokon-bot
     runtime: docker
-    plan: 0.5c-512mb
+    plan: free
     region: frankfurt
     dockerfilePath: ./Dockerfile
-    disk:
-      name: urokon-data
-      mountPath: /var/data
-      sizeGB: 1
+    healthCheckPath: /health
     envVars:
       - key: BOT_TOKEN
+        sync: false
+      - key: DATABASE_URL
+        sync: false
+      - key: WEBHOOK_SECRET
         sync: false
       - key: ADMIN_IDS
         value: "0"
       - key: CLASS_NAME
-        value: 10А
+        value: "10А"
       - key: TIMEZONE
-        value: Asia/Yekaterinburg
-      - key: DB_PATH
-        value: /var/data/urokon.db
+        value: "Asia/Yekaterinburg"
       - key: LOG_LEVEL
-        value: INFO
+        value: "INFO"
