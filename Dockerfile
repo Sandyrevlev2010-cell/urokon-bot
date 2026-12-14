@@ -11,6 +11,7 @@ RUN apt-get update \
        tesseract-ocr-rus \
        tesseract-ocr-eng \
        tzdata \
+       ca-certificates \
     && tesseract --list-langs | grep -qx 'rus' \
     && tesseract --list-langs | grep -qx 'eng' \
     && rm -rf /var/lib/apt/lists/*
@@ -21,4 +22,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY bot.py database.py schedule.py ./
 
-CMD ["python", "bot.py"]
+CMD ["sh", "-c", "uvicorn bot:app --host 0.0.0.0 --port ${PORT:-10000}"]
