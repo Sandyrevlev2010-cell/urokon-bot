@@ -73,14 +73,16 @@ except ZoneInfoNotFoundError:
     LOCAL_TZ = ZoneInfo("UTC")
 
 if not TOKEN:
-    raise RuntimeError("BOT_TOKEN is not set. Add it in Render Environment, not in source code.")
+    log.warning("BOT_TOKEN is missing. Web service will start in setup mode; Telegram updates are disabled.")
 if not DATABASE_URL and os.getenv("RENDER_EXTERNAL_URL"):
-    raise RuntimeError("DATABASE_URL must be set for hosted deployment; SQLite is only for local use.")
+    log.warning("DATABASE_URL is missing. Hosted bot will remain in setup mode until PostgreSQL is configured.")
 if not ADMIN_IDS:
     log.warning("ADMIN_IDS is empty: no user can access admin commands until it is configured.")
 
 db = Database(DB_PATH, database_url=DATABASE_URL)
-bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+# A syntactically valid placeholder lets FastAPI expose /health before the owner
+# adds the real token in Render. No Telegram API calls are made in setup mode.
+bot = Bot(TOKEN or "123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
 
@@ -540,11 +542,16 @@ async def configure_commands() -> None:
 
 @asynccontextmanager
 async def lifespan(application: FastAPI):
-    await configure_commands()
     polling_task = None
     if RENDER_EXTERNAL_URL:
-        if not WEBHOOK_SECRET or len(WEBHOOK_SECRET) < 32:
-            raise RuntimeError("WEBHOOK_SECRET must be set to a random value of at least 32 characters.")
+        ready = bool(TOKEN and DATABASE_URL and WEBHOOK_SECRET and len(WEBHOOK_SECRET) >= 32)
+        if not ready:
+            log.warning(
+                "Setup mode: add BOT_TOKEN, DATABASE_URL and a WEBHOOK_SECRET of at least 32 characters in Render Environment."
+            )
+            yield
+            return
+        await configure_commands()
         webhook_url = f"{RENDER_EXTERNAL_URL}/telegram/webhook"
         await bot.set_webhook(
             url=webhook_url,
@@ -555,11 +562,15 @@ async def lifespan(application: FastAPI):
         )
         log.info("Webhook configured: %s", webhook_url)
     else:
-        await bot.delete_webhook(drop_pending_updates=False)
-        polling_task = asyncio.create_task(
-            dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
-        )
-        log.info("Local polling mode started")
+        if TOKEN:
+            await configure_commands()
+            await bot.delete_webhook(drop_pending_updates=False)
+            polling_task = asyncio.create_task(
+                dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+            )
+            log.info("Local polling mode started")
+        else:
+            log.warning("Local setup mode: set BOT_TOKEN to enable polling.")
     log.info(
         "UrokON started: class=%s timezone=%s admins=%d postgres=%s",
         CLASS_NAME, TIMEZONE_NAME, len(ADMIN_IDS), bool(DATABASE_URL),
@@ -580,7 +591,11 @@ app = FastAPI(title="UrokON", version="1.0.0", lifespan=lifespan)
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "service": "urokon-bot"}
+    return {
+        "ok": True,
+        "service": "urokon-bot",
+        "configured": bool(TOKEN and DATABASE_URL and WEBHOOK_SECRET and len(WEBHOOK_SECRET) >= 32),
+    }
 
 
 @app.post("/telegram/webhook")
@@ -588,6 +603,8 @@ async def telegram_webhook(
     request: Request,
     x_telegram_bot_api_secret_token: str | None = Header(default=None),
 ):
+    if not (TOKEN and DATABASE_URL and WEBHOOK_SECRET):
+        raise HTTPException(status_code=503, detail="Bot setup is incomplete")
     if not WEBHOOK_SECRET or not x_telegram_bot_api_secret_token:
         raise HTTPException(status_code=403, detail="Forbidden")
     if not hmac.compare_digest(x_telegram_bot_api_secret_token, WEBHOOK_SECRET):
