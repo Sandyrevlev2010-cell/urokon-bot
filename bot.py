@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import html
+import hmac
 import logging
 import os
 import tempfile
 from datetime import datetime
 from pathlib import Path
+from contextlib import asynccontextmanager
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import pytesseract
@@ -20,12 +22,17 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandStart
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import JSONResponse
+import uvicorn
+
 from aiogram.types import (
     BotCommand,
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     Message,
+    Update,
 )
 
 from database import Database
@@ -52,7 +59,10 @@ ADMIN_IDS = {
     if value.strip().isdigit()
 }
 CLASS_NAME = os.getenv("CLASS_NAME", "10А").strip() or "10А"
-DB_PATH = os.getenv("DB_PATH", "/var/data/urokon.db")
+DB_PATH = os.getenv("DB_PATH", "./data/urokon.db")
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+WEBHOOK_SECRET = os.getenv("WEBHOOK_SECRET", "").strip()
+RENDER_EXTERNAL_URL = os.getenv("RENDER_EXTERNAL_URL", "").rstrip("/")
 TIMEZONE_NAME = os.getenv("TIMEZONE", "Asia/Yekaterinburg")
 MAX_PHOTO_BYTES = 10 * 1024 * 1024
 
@@ -64,10 +74,12 @@ except ZoneInfoNotFoundError:
 
 if not TOKEN:
     raise RuntimeError("BOT_TOKEN is not set. Add it in Render Environment, not in source code.")
+if not DATABASE_URL and os.getenv("RENDER_EXTERNAL_URL"):
+    raise RuntimeError("DATABASE_URL must be set for hosted deployment; SQLite is only for local use.")
 if not ADMIN_IDS:
     log.warning("ADMIN_IDS is empty: no user can access admin commands until it is configured.")
 
-db = Database(DB_PATH)
+db = Database(DB_PATH, database_url=DATABASE_URL)
 bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
@@ -515,8 +527,7 @@ async def cancel_delete_callback(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
-async def main() -> None:
-    await bot.delete_webhook(drop_pending_updates=False)
+async def configure_commands() -> None:
     await bot.set_my_commands([
         BotCommand(command="today", description="Расписание на сегодня"),
         BotCommand(command="tomorrow", description="Расписание на завтра"),
@@ -525,15 +536,71 @@ async def main() -> None:
         BotCommand(command="stop", description="Отключить уведомления"),
         BotCommand(command="myid", description="Показать Telegram ID"),
     ])
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    await configure_commands()
+    polling_task = None
+    if RENDER_EXTERNAL_URL:
+        if not WEBHOOK_SECRET or len(WEBHOOK_SECRET) < 32:
+            raise RuntimeError("WEBHOOK_SECRET must be set to a random value of at least 32 characters.")
+        webhook_url = f"{RENDER_EXTERNAL_URL}/telegram/webhook"
+        await bot.set_webhook(
+            url=webhook_url,
+            secret_token=WEBHOOK_SECRET,
+            max_connections=5,
+            allowed_updates=dp.resolve_used_update_types(),
+            drop_pending_updates=False,
+        )
+        log.info("Webhook configured: %s", webhook_url)
+    else:
+        await bot.delete_webhook(drop_pending_updates=False)
+        polling_task = asyncio.create_task(
+            dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        )
+        log.info("Local polling mode started")
     log.info(
-        "UrokON started: class=%s timezone=%s admins=%d db=%s",
-        CLASS_NAME, TIMEZONE_NAME, len(ADMIN_IDS), DB_PATH,
+        "UrokON started: class=%s timezone=%s admins=%d postgres=%s",
+        CLASS_NAME, TIMEZONE_NAME, len(ADMIN_IDS), bool(DATABASE_URL),
     )
     try:
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        yield
     finally:
+        if polling_task:
+            await dp.stop_polling()
+            await polling_task
+        else:
+            await bot.delete_webhook(drop_pending_updates=False)
         await bot.session.close()
 
 
+app = FastAPI(title="UrokON", version="1.0.0", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health():
+    return {"ok": True, "service": "urokon-bot"}
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(
+    request: Request,
+    x_telegram_bot_api_secret_token: str | None = Header(default=None),
+):
+    if not WEBHOOK_SECRET or not x_telegram_bot_api_secret_token:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if not hmac.compare_digest(x_telegram_bot_api_secret_token, WEBHOOK_SECRET):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    try:
+        payload = await request.json()
+        update = Update.model_validate(payload, context={"bot": bot})
+        await dp.feed_update(bot, update)
+    except Exception:
+        log.exception("Failed to process Telegram webhook update")
+        raise HTTPException(status_code=500, detail="Update processing failed")
+    return JSONResponse({"ok": True})
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    uvicorn.run("bot:app", host="0.0.0.0", port=int(os.getenv("PORT", "10000")))
